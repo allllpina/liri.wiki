@@ -332,12 +332,3 @@ The Projects Service owns project-related business logic and data persistence.
 The Authentication Service remains responsible for user authentication and session management.
 
 The AI functionality currently present in the service is undergoing redevelopment and is not considered part of the completed core project management functionality.
-
-## Related Pages
-
-- [System Architecture](System-Architecture)
-- [Authentication Service](Authentication-Service)
-- [Database Design](Database-Design)
-- [Real-time Communication](Real-time-Communication)
-- [API Reference](API-Reference)
-- [Security Model](Security-Model)
