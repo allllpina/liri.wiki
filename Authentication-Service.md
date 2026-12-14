@@ -1,5 +1,3 @@
-# Authentication Service
-
 ## Overview
 
 The Authentication Service is a FastAPI microservice responsible for user registration, authentication, session management, and user identity verification.
