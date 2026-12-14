@@ -3,3 +3,5 @@ Here you can find all technical information about this project!
 - [🛠 System Architecture](https://github.com/allllpina/lirili-larila/wiki/System-Architecture)
 - [🔑 Authentication Service](https://github.com/allllpina/lirili-larila/wiki/Authentication-Service)
 - [🗂️ Projects Service](https://github.com/allllpina/lirili-larila/wiki/Projects-Service)
+
+In case you couldn't find answers to your questions, you are welcome to [contact me directly](https://wa.me/message/6LPMN6APW734G1).
