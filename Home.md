@@ -5,5 +5,6 @@ Here you can find all technical information about this project!
 - [🗂️ Projects Service](https://github.com/allllpina/lirili-larila/wiki/Projects-Service)
 - [⛁ Database Design](https://github.com/allllpina/lirili-larila/wiki/Database-Design)
 - [🔌 API Reference](https://github.com/allllpina/lirili-larila/wiki/API-Reference)
+- [✨ AI Integration](https://github.com/allllpina/lirili-larila/wiki/AI-Integration)
 
 In case you couldn't find answers to your questions, you are welcome to [contact me directly](https://wa.me/message/6LPMN6APW734G1).
