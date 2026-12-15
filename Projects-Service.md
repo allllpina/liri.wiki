@@ -242,12 +242,12 @@ Costs are propagated through the hierarchy:
 ```mermaid
 flowchart TD
     A[Collaborator Hourly Rates] --> B[Task Cost]
-    B --> C[Board Cost]
-    C --> D[Page Cost]
-    D --> E[Project Cost]
+    B --> C[Board Cost Calculation]
+    B --> D[Page Cost Calculation]
+    B --> E[Project Cost Calculation]
 ```
 
-Task costs are stored in MongoDB and recalculated when relevant task information changes. Higher-level reports aggregate the stored task costs.
+Task costs are stored in MongoDB. Higher-level costs (board, page, and project totals) are calculated from stored task costs when requested.
 
 ### Financial Data Privacy
 
