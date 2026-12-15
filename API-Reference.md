@@ -354,4 +354,4 @@ Several project mutations also broadcast events to connected WebSocket clients:
 - Board creation, update, and deletion.
 - Task creation, update, deletion, and movement.
 
-The WebSocket protocol and event payload structure are documented separately in [Real-time Communication](https://github.com/allllpina/lirili-larila/wiki/Real%E2%80%90time-Communication).
+The WebSocket protocol and event payload structure are documented separately in [Real-time Communication](https://github.com/allllpina/liri/wiki/Real%E2%80%90time-Communication).
