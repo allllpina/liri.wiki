@@ -4,5 +4,6 @@ Here you can find all technical information about this project!
 - [🔑 Authentication Service](https://github.com/allllpina/lirili-larila/wiki/Authentication-Service)
 - [🗂️ Projects Service](https://github.com/allllpina/lirili-larila/wiki/Projects-Service)
 - [⛁ Database Design](https://github.com/allllpina/lirili-larila/wiki/Database-Design)
+- [🔌 API Reference](https://github.com/allllpina/lirili-larila/wiki/API-Reference)
 
 In case you couldn't find answers to your questions, you are welcome to [contact me directly](https://wa.me/message/6LPMN6APW734G1).
