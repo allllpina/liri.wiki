@@ -1,207 +1,319 @@
 ## Overview
 
-Liri is designed to incorporate AI-assisted project management capabilities. The intended integration allows users to receive AI-generated recommendations based on the structure and contents of their projects.
+Liri provides AI-assisted task prioritization through an asynchronous inference pipeline.
 
-The AI architecture is being redeveloped. The existing implementation is considered legacy and is not the foundation for the planned inference system.
+The AI subsystem analyzes a project's structure and task metadata, generates priority recommendations, and returns them as a structured proposal. Users can review the recommendations and selectively apply them.
 
-This document distinguishes between the current integration and the target architecture.
+AI inference is separated from the Projects Service and executed by a dedicated background worker. The Projects Service remains responsible for authorization, project data, job management, and applying accepted changes.
 
-## Current State
+Currently implemented AI functionality focuses on task prioritization. Document-based project generation and project-structure modification are planned for future development.
 
-The Projects Service currently contains a legacy AI evaluation endpoint.
-
-Its intended purpose is to analyze project tasks and provide prioritization recommendations. The implementation is being replaced and should not be considered the final AI architecture.
-
-The current implementation has the following limitations:
-
-- AI processing is coupled to the Projects Service.
-- The integration does not provide the planned asynchronous job lifecycle.
-- The existing evaluation flow does not implement the intended structured proposal and approval workflow.
-
-The legacy endpoint is documented in the [API Reference](API-Reference).
-
-## Target Architecture
-
-The planned architecture separates AI inference from the main project-management backend.
-
-The Projects Service remains responsible for project data, authorization, and applying accepted changes. A dedicated AI worker handles long-running inference tasks.
+## Architecture
 
 ### Main Components
 
 | Component | Responsibility |
 |---|---|
-| Projects Service | Receives AI requests, validates access, prepares project context, and manages job records |
+| Projects Service | Validates access, creates project snapshots, manages jobs, and exposes job results |
 | AI Worker | Executes asynchronous AI workflows |
-| Celery | Dispatches and executes background jobs |
-| Redis | Acts as the Celery message broker and supports real-time event distribution |
-| MongoDB | Stores AI job metadata, status, progress, and results |
-| MinIO | Stores uploaded files and other AI-related artifacts |
-| Groq | Planned external LLM inference provider |
-| LangGraph | Orchestrates multi-step AI workflows |
+| Celery | Dispatches background jobs |
+| Redis | Acts as the Celery broker and distributes real-time events |
+| MongoDB | Stores project data and AI job records |
+| LangGraph | Orchestrates the prioritization workflow |
+| LLM Client | Provides a provider-independent interface for model inference |
+| Groq | Supported LLM provider |
+| Google AI Studio | Supported LLM provider |
+| Garage | S3-compatible object storage infrastructure; document-processing integration is planned |
 
 ### High-Level Workflow
 
 ```mermaid
 flowchart TD
-    A[Frontend] --> B[Projects Service]
-    B --> C[Create AI Job]
-    C --> D[(MongoDB Jobs)]
-    C --> E[Celery Broker]
-    E --> F[AI Worker]
-    F --> G[LangGraph Workflow]
-    G --> H[Groq LLM API]
-    H --> G
-    G --> F
-    F --> D
-    F --> I[Redis Pub/Sub]
-    I --> J[WebSocket Hub]
-    J --> A
+    FE[Frontend] -->|POST /jobs| API[Projects Service]
+
+    API -->|Validate access and limits| API
+    API -->|Build project snapshot| SNAP[Project Snapshot]
+    SNAP --> DB[(MongoDB Jobs)]
+    API -->|Enqueue job| REDIS[(Redis Broker)]
+
+    REDIS --> CELERY[Celery Worker]
+    CELERY --> GRAPH[LangGraph]
+
+    GRAPH --> LOAD[Load]
+    LOAD --> GENERATE[Generate]
+    GENERATE --> VALIDATE[Validate]
+    VALIDATE -->|Invalid, attempts left| GENERATE
+    VALIDATE -->|Valid or retry limit reached| RULES[Apply Rules]
+
+    GENERATE --> LLM[LLM Provider]
+    LLM --> GENERATE
+
+    RULES --> DB
+    RULES --> PUB[Redis Pub/Sub]
+
+    PUB --> WS[WebSocket Hub]
+    WS --> FE
+
+    FE -->|"GET /jobs/{id}"| API
+    API --> DB
+
+    FE -->|Review and apply| TASKS[Task API]
+    TASKS --> DB
 ```
 
-The worker processes jobs independently of the HTTP request lifecycle. The frontend can retrieve job status and receive updates through the existing real-time communication infrastructure.
+The worker processes jobs independently of the HTTP request lifecycle. Job state is persisted in MongoDB, while Redis Pub/Sub distributes progress and status events to connected clients.
 
 ## Asynchronous Job Processing
 
-AI operations may take longer than ordinary API requests. They are therefore planned to use an asynchronous job model.
+AI operations use an asynchronous job model.
 
-A job record is expected to contain:
+The frontend submits a job request and receives an identifier immediately. It can then retrieve the job state through the HTTP API or receive updates through WebSocket events.
+
+### Job Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued
+    queued --> running
+    running --> succeeded
+    running --> failed
+    succeeded --> [*]
+    failed --> [*]
+```
+
+| Status | Description |
+|---|---|
+| `queued` | Job has been created and submitted to the background queue |
+| `running` | Worker has claimed the job and started processing |
+| `succeeded` | Processing completed successfully and the result is available |
+| `failed` | Processing failed or exceeded its execution timeout |
+
+### Job Data
+
+A job record contains the following information:
 
 | Field | Description |
 |---|---|
 | `id` | Unique job identifier |
-| `type` | Type of AI operation |
-| `project_id` | Associated project |
-| `user_id` | User who initiated the operation |
-| `status` | Current job state |
-| `file_key` | Optional reference to an uploaded file |
-| `progress` | Processing progress |
-| `result` | Generated result |
-| `error` | Error information, if processing fails |
-| `tokens` | Token usage information |
+| `type` | Job type |
+| `project_id` | Associated project, if applicable |
+| `user_id` | User who initiated the job |
+| `status` | Current lifecycle state |
+| `input` | Internal input data, including the project snapshot |
+| `progress` | Processing progress (0–100) |
+| `result` | Structured processing result |
+| `error` | Error message, if processing fails |
+| `tokens` | Input and output token usage |
 | `created_at` | Job creation timestamp |
 | `updated_at` | Last update timestamp |
+| `finished_at` | Completion timestamp |
 
-The planned lifecycle is:
+Internal fields such as `user_id` and `input` are not exposed by the public job response.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Pending
-    Pending --> Processing
-    Processing --> Completed
-    Processing --> Failed
-    Completed --> [*]
-    Failed --> [*]
-```
+### Job Endpoints
 
-The API is planned to expose endpoints for submitting a job and retrieving its current state:
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/api/v1/jobs` | Create and enqueue a job |
+| `GET` | `/api/v1/jobs/{job_id}` | Retrieve job status and result |
 
-- `POST /jobs` — submit an AI job and receive its identifier.
-- `GET /jobs/{id}` — retrieve job status and available results.
+Job creation returns HTTP `202 Accepted`.
 
-The submission endpoint is expected to return HTTP `202 Accepted`.
+The current implementation supports the following job types:
+
+- `prioritize` — AI-powered task prioritization.
+- `hello` — lightweight background-processing test job.
+
+### Reliability
+
+The worker uses Celery reliability settings, including late acknowledgements, controlled prefetching, execution time limits, and bounded concurrency.
+
+A periodic maintenance task detects and marks jobs that remain stuck in the running state.
+
+The worker also claims jobs atomically to prevent duplicate execution.
 
 ## AI Workflow Orchestration
 
-LangGraph is planned to coordinate multi-step inference workflows.
+LangGraph coordinates the task-prioritization workflow.
 
-The first target workflow focuses on task prioritization.
+### Prioritization Graph
 
 ```mermaid
 flowchart TD
-    A[Load Project Snapshot] --> B[Generate Priorities]
-    B --> C[Validate Structured Output]
-    C --> D{Valid?}
-    D -->|No| E[Retry]
-    E --> B
-    D -->|Yes| F[Apply Business Rules]
-    F --> G[Store Proposal]
+    START([Start]) --> LOAD[Load Project Snapshot]
+    LOAD --> GENERATE[Generate Structured Priorities]
+    GENERATE --> VALIDATE[Validate Model Output]
+
+    VALIDATE --> DECISION{Valid output?}
+
+    DECISION -->|No, attempts remaining| GENERATE
+    DECISION -->|Yes| RULES[Apply Business Rules]
+    DECISION -->|No, retry limit reached| RULES
+
+    RULES --> PROPOSAL[Build Prioritization Proposal]
+    PROPOSAL --> END([End])
 ```
 
-The workflow is intended to:
+The graph consists of four nodes:
 
-1. Load a project snapshot containing the information needed for inference.
-2. Request task prioritization from the LLM.
-3. Validate the returned structured output.
-4. Retry generation when the result does not satisfy the expected schema.
-5. Apply application-level business rules.
-6. Store the generated result as a proposal.
+1. **Load** — validates the project snapshot and identifies tasks eligible for prioritization.
+2. **Generate** — requests structured priority recommendations from the configured LLM provider.
+3. **Validate** — checks the response against the expected schema and project context.
+4. **Apply Rules** — filters invalid or ineligible recommendations and builds the final proposal.
 
-Business rules must be enforced by application code rather than relying exclusively on prompt instructions. For example, existing user-defined task priorities should not be overwritten by generated recommendations.
+The graph allows up to three generation attempts. When the model returns invalid or incomplete output, the validation feedback is included in the next generation request.
+
+If the graph cannot produce a usable result, the job fails rather than returning an invalid proposal.
+
+### Structured Output
+
+The model must return one recommendation for each eligible task.
+
+Each recommendation contains:
+
+| Field | Description |
+|---|---|
+| `ref` | Temporary task reference used inside the model prompt |
+| `priority` | Suggested priority: `high`, `medium`, or `low` |
+| `reason` | Short explanation for the recommendation |
+
+The model does not receive actual task IDs. Temporary references are mapped back to real task IDs by the application.
+
+### Business Rules
+
+Critical business rules are enforced in application code, not exclusively through prompts.
+
+The prioritization workflow ensures that:
+
+- Tasks that already have a priority are not modified.
+- Completed tasks are excluded from prioritization.
+- References to nonexistent tasks are rejected.
+- Duplicate recommendations are rejected.
+- Missing recommendations are detected.
+- Only valid recommendations are included in the final proposal.
+
+The best valid partial response can be retained when a subsequent generation attempt does not improve the result.
+
+## LLM Provider Integration
+
+The inference layer uses a provider-independent `LLMClient` interface.
+
+The active provider is selected through the `LLM_PROVIDER` configuration setting.
+
+Supported providers:
+
+| Provider | Configuration |
+|---|---|
+| Groq | `LLM_PROVIDER=groq` |
+| Google AI Studio | `LLM_PROVIDER=google` |
+
+Provider-specific implementations are isolated behind the common client interface. This allows the graph to operate independently of the underlying model provider.
+
+The integration supports structured output, token usage reporting, and retry handling for transient failures and rate limits.
+
+The retry mechanism respects provider retry information, including `Retry-After` when available.
+
+Provider credentials and model configuration are supplied through environment variables and are loaded by the worker.
 
 ## Project Context and Data Boundaries
 
-The AI Worker should receive a purpose-built project snapshot rather than unrestricted access to the application database.
+The AI Worker does not access the project database directly.
 
-The snapshot is intended to contain only the information required for the requested operation.
+Before a prioritization job is enqueued, the Projects Service creates a purpose-built project snapshot and stores it as part of the job input.
 
-Sensitive and unnecessary fields, including collaborator salary information and internal service metadata, must be excluded.
+The snapshot contains only the information required for prioritization.
 
-The Projects Service remains the owner of project data. The AI Worker produces recommendations and structured results but does not directly modify project records.
+### Snapshot Contents
 
-This separation keeps authorization and business rules within the main backend.
-
-## Structured Output and Validation
-
-AI responses are expected to follow explicitly defined Pydantic schemas.
-
-The application should validate generated data before making it available to the frontend.
-
-Validation is intended to cover:
-
-- Required fields and data types.
-- Valid task identifiers.
-- Supported priority values.
-- Consistency with the project snapshot.
-- Application-level business constraints.
-
-Invalid output must not be applied to project data.
-
-## Human Review and Approval
-
-AI-generated results are intended to be presented as proposals rather than immediately applied changes.
-
-The user should be able to review the recommendations before accepting them.
-
-The planned workflow is:
-
-```mermaid
-flowchart TD
-    A[AI Generates Proposal] --> B[Backend Validates Result]
-    B --> C[Frontend Displays Proposal]
-    C --> D{User Decision}
-    D -->|Accept| E[Projects Service Applies Changes]
-    D -->|Reject| F[Discard Proposal]
-    D -->|Edit| G[User Modifies Proposal]
-    G --> E
-```
-
-The Projects Service remains responsible for applying accepted changes and enforcing the user's permissions.
-
-The exact approval and persistence API will be documented after implementation.
-
-## Planned Development Stages
-
-The AI integration is intended to be implemented incrementally.
-
-| Stage | Planned Work |
+| Data | Included |
 |---|---|
-| Infrastructure | Add Redis, MinIO, Celery, job storage, and a dedicated worker |
-| Asynchronous processing | Implement job submission, status tracking, and progress events |
-| Prioritization workflow | Integrate Groq and LangGraph with structured output validation |
-| Proposal handling | Store generated recommendations and introduce user approval |
-| Document-based planning | Extend AI workflows to interpret uploaded requirements and propose project structure changes |
+| Project name and description | Yes |
+| Page names and descriptions | Yes |
+| Board names and descriptions | Yes |
+| Task names and descriptions | Yes |
+| Task status and existing priority | Yes |
+| Tags | Yes |
+| Deadlines and expiration state | Yes |
+| Assignee roles | Yes |
+| Real task IDs | No |
+| User IDs | No |
+| Hourly rates and costs | No |
+| Internal service metadata | No |
 
-The later document-based planning workflow is intended to allow users to create or update projects from requirements documents. The AI system would interpret the requirements together with the existing project structure and return structured proposed changes for user review.
+Task names, descriptions, tags, and other user-controlled text are treated as untrusted input. Instructions embedded in project data must not override the system prompt or application rules.
+
+The Projects Service remains the owner of project data and authorization.
+
+The worker can update job records and publish job events, but it does not directly modify project entities.
+
+## Human Review and Applying Results
+
+AI-generated recommendations are returned as proposals. They are not automatically applied to tasks.
+
+The frontend provides a review interface where users can:
+
+- Inspect suggested priorities.
+- Read the explanation associated with each recommendation.
+- Select or deselect individual recommendations.
+- Apply selected recommendations.
+- Discard the current proposal or run the analysis again.
+
+### Applying Priorities
+
+Applying a proposal uses the existing task API rather than a separate job-application endpoint.
+
+For each selected recommendation, the frontend:
+
+1. Retrieves the current task.
+2. Checks whether its priority is still unset.
+3. Updates the task if no priority has been assigned in the meantime.
+4. Skips the task if a user has already assigned a priority.
+5. Tracks failed updates and reports an application summary.
+
+This ensures that a priority assigned manually always takes precedence over an AI recommendation.
+
+The job result remains a record of the generated proposal. Applying or discarding recommendations is currently handled by the frontend and existing task operations.
+
+## Usage Limits and Resource Management
+
+AI job creation is subject to application-level limits.
+
+The current defaults are:
+
+- One active AI analysis per user.
+- A maximum of 10 AI analyses per user per UTC day.
+- A global maximum of 50 AI analyses per UTC day.
+
+The worker also uses bounded concurrency and execution time limits to control resource consumption.
+
+Token usage is recorded in the job result metadata.
+
+## Planned Development
+
+The current AI implementation establishes the infrastructure and workflow for asynchronous inference and task prioritization.
+
+The following capabilities remain planned:
+
+- Uploading project requirement documents.
+- Extracting requirements from PDF, DOCX, Markdown, and text files.
+- Generating a new project structure from a document.
+- Comparing requirements against an existing project.
+- Proposing additions and updates to pages, boards, and tasks.
+- Human review and partial approval of project-structure changes.
+- Evaluation datasets and model-quality benchmarking.
+- Production deployment and inference observability improvements.
+
+These capabilities are part of the next development stages and are not currently available as completed workflows.
 
 ## Design Principles
 
-The planned AI integration follows several architectural principles:
+The AI subsystem follows these principles:
 
 - **Service separation:** inference runs independently from the Projects Service.
 - **Asynchronous execution:** long-running operations do not block HTTP requests.
-- **Controlled data access:** the worker receives only the project context required for a task.
-- **Structured output:** generated results must satisfy application-defined schemas.
-- **Business-rule enforcement:** critical constraints are checked in application code.
-- **Human oversight:** generated changes require user review before application.
-- **Provider abstraction:** the LLM integration should be replaceable without redesigning the entire workflow.
-
+- **Controlled data access:** the worker receives a purpose-built snapshot instead of unrestricted database access.
+- **Structured output:** model responses are validated against application-defined schemas.
+- **Business-rule enforcement:** critical constraints are implemented in code.
+- **Human oversight:** generated recommendations require user review before application.
+- **Provider abstraction:** model providers can be replaced without redesigning the workflow.
+- **Reliability:** job state, retries, timeouts, and progress are managed independently of the HTTP request lifecycle.
