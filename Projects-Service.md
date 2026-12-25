@@ -1,10 +1,18 @@
 ## Overview
 
-The Projects Service is a FastAPI microservice responsible for the core project management functionality of Liri.
+The Projects Service is a FastAPI microservice responsible for project
+management and project-scoped operations in Liri.
 
-It manages project structures, task organization, collaboration, access control, and project cost calculations. The service uses MongoDB as its primary database and communicates with the frontend through REST API endpoints and WebSocket connections.
+It manages projects, pages, boards, tasks, collaborators, access
+control, and project cost calculations. It also owns the API-side
+orchestration of background jobs that operate on project data, including
+AI prioritization.
 
-Authentication is delegated to the Authentication Service. The Projects Service validates JWT access tokens and independently enforces project-level permissions.
+The service uses MongoDB for persistence, Redis for job queuing and
+event delivery, and WebSockets for real-time updates to connected
+clients. Authentication is delegated to the Authentication Service; the
+Projects Service validates access tokens and enforces project-level
+permissions.
 
 ## Responsibilities
 
@@ -16,17 +24,26 @@ The Projects Service is responsible for:
 - Enforcing project-level access control.
 - Calculating task, board, page, and project costs.
 - Protecting financial information according to user permissions.
-- Broadcasting project changes to connected clients through WebSockets.
+- Creating and tracking background jobs related to projects.
+- Preparing project snapshots for AI jobs.
+- Publishing project and job events for real-time delivery.
+
+AI model execution is handled by the separate AI Worker. The Projects
+Service remains responsible for validating requests, checking
+permissions and limits, preparing job input, storing job state, and
+exposing job results to the client.
 
 ## Technology Stack
 
 | Component | Technology |
-|---|---|
+| --- | --- |
 | API framework | FastAPI |
 | Database | MongoDB 7 |
-| Database driver | Motor |
+| Database driver | PyMongo Async |
 | Data validation | Pydantic |
 | Authentication | JWT |
+| Job queue and event broker | Redis |
+| Background job orchestration | Celery |
 | Real-time communication | WebSockets |
 | Testing | Pytest |
 | Containerization | Docker |
@@ -37,11 +54,11 @@ A project is organized hierarchically:
 
 ```mermaid
 flowchart TD
-    Project --> Page
-    Page --> Board
-    Board --> Task
-    Task --> Collaborators
-    Task --> CustomFields
+    Project --> Pages
+    Pages --> Boards
+    Boards --> Tasks
+    Tasks --> Collaborators
+    Tasks --> CustomFields[Custom fields]
 ```
 
 ### Project
@@ -56,46 +73,33 @@ A project is the top-level entity. It contains:
 
 ### Page
 
-Pages belong to a project and organize its boards.
-
-Each page contains:
-
-- Name and description.
-- Project ID.
-- References to its boards.
-- Calculated page cost.
+Pages belong to a project and organize its boards. Each page contains a
+name, description, project ID, references to its boards, and a
+calculated page cost.
 
 ### Board
 
-Boards belong to pages and contain tasks.
-
-Each board contains:
-
-- Name and description.
-- Project and page IDs.
-- References to its tasks.
-- Calculated board cost.
+Boards belong to pages and contain tasks. Each board contains a name,
+description, project and page IDs, references to its tasks, and a
+calculated board cost.
 
 ### Task
 
-Tasks are the main units of work.
-
-A task contains:
+Tasks are the main units of work. A task contains:
 
 - Name and description.
 - Project and board IDs.
 - Assigned collaborators.
 - Priority: `low`, `medium`, or `high`.
 - Status: `not_done`, `in_progress`, or `complete`.
-- Tags.
-- Custom fields.
+- Tags and custom fields.
 - Estimated or recorded completion time.
 - Calculated cost.
 
 Custom fields support four types:
 
 | Type | Description |
-|---|---|
+| --- | --- |
 | `deadline_date` | A date-based deadline with an expiration indicator. |
 | `checkbox` | A boolean value with an associated text label. |
 | `text` | A free-text field. |
@@ -110,7 +114,7 @@ All project-related endpoints require a valid Bearer access token.
 ### Projects
 
 | Method | Endpoint | Description |
-|---|---|---|
+| --- | --- | --- |
 | POST | `/api/v1/projects` | Create a project. |
 | GET | `/api/v1/projects` | Retrieve projects belonging to the current user. |
 | GET | `/api/v1/projects/{project_id}` | Retrieve a specific project. |
@@ -121,7 +125,7 @@ All project-related endpoints require a valid Bearer access token.
 ### Pages
 
 | Method | Endpoint | Description |
-|---|---|---|
+| --- | --- | --- |
 | POST | `/api/v1/projects/{project_id}/pages` | Create a page. |
 | GET | `/api/v1/pages/{page_id}` | Retrieve a page. |
 | PATCH | `/api/v1/pages/{page_id}` | Update a page. |
@@ -130,7 +134,7 @@ All project-related endpoints require a valid Bearer access token.
 ### Boards
 
 | Method | Endpoint | Description |
-|---|---|---|
+| --- | --- | --- |
 | POST | `/api/v1/pages/{page_id}/boards` | Create a board. |
 | GET | `/api/v1/boards/{board_id}` | Retrieve a board. |
 | PATCH | `/api/v1/boards/{board_id}` | Update a board. |
@@ -139,37 +143,117 @@ All project-related endpoints require a valid Bearer access token.
 ### Tasks
 
 | Method | Endpoint | Description |
-|---|---|---|
+| --- | --- | --- |
 | POST | `/api/v1/boards/{board_id}/tasks` | Create a task in a board. |
 | GET | `/api/v1/tasks/{task_id}` | Retrieve a task. |
 | PATCH | `/api/v1/tasks/{task_id}` | Update a task. |
 | DELETE | `/api/v1/tasks/{task_id}` | Delete a task. |
 | POST | `/api/v1/tasks/{task_id}/move` | Move a task to another board. |
 
+### Background Jobs
+
+Project-related background work is exposed through the Jobs API:
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| POST | `/api/v1/jobs` | Create and enqueue a background job. Returns `202 Accepted` and a `job_id`. |
+| GET | `/api/v1/jobs/{job_id}` | Retrieve the current user's job and its result or error. |
+
+The supported job types are currently `hello` and `prioritize`. The
+`prioritize` job requires a `project_id`.
+
+The Jobs API and job lifecycle are described in more detail in the [API
+Reference](https://github.com/allllpina/liri/wiki/API-Reference) and [AI
+Worker](https://github.com/allllpina/liri/wiki/AI-Worker) pages.
+
+## AI Job Orchestration
+
+The Projects Service coordinates AI jobs but does not execute model
+inference inside the API request.
+
+For a `prioritize` job, the flow is:
+
+1. The client sends `POST /api/v1/jobs` with `type: "prioritize"` and a
+   `project_id`.
+2. The Projects Service verifies that the user has at least the
+   `editor` role in the project.
+3. It checks AI job limits and verifies that there are tasks eligible
+   for prioritization.
+4. `SnapshotService` reads the project, pages, boards, and tasks and
+   builds a compact `ProjectSnapshot`.
+5. The snapshot is stored in the job document as internal input. It is
+   not included in the public `JobResponse`.
+6. The job is stored in MongoDB with the `queued` status and its ID and
+   type are sent to Celery through Redis.
+7. The AI Worker processes the job and stores progress, result, token
+   usage, or error in the job record.
+8. The client retrieves the job through `GET /api/v1/jobs/{job_id}` or
+   receives `job_updated` events through WebSocket.
+
+The API prepares the snapshot so the worker does not need to query
+project, page, board, or task collections. The worker accesses the job
+data needed to execute and update the job, but project data is passed to
+it as the prepared snapshot.
+
+### Job Permissions and Limits
+
+The minimum role required to start a project job is defined by job type.
+The current `prioritize` job requires the `editor` role; viewers and
+users who are not project members cannot start it.
+
+AI job limits are checked before the project snapshot is built:
+
+- One active AI analysis per user.
+- 10 AI analyses per user per UTC day by default.
+- 50 AI analyses globally per UTC day by default.
+
+The daily limits are configurable through `AI_JOBS_PER_USER_PER_DAY` and
+`AI_JOBS_PER_DAY`.
+
+### Proposal Application
+
+The AI prioritization result is a proposal, not an automatic project
+mutation.
+
+The frontend presents suggested priorities for review. The user chooses
+which suggestions to apply; accepted priorities are written through the
+regular task update API. A priority that has already been set is not
+overwritten during application.
+
+This keeps model output separate from project state changes: the
+Projects Service remains the authority for validating and persisting
+task updates.
+
 ## Access Control
 
 Project access is based on three roles:
 
-- **Owner** — the user who created the project.
-- **Editor** — a collaborator who can modify project content.
-- **Viewer** — a collaborator with read-only access.
+- **Owner** --- the user who created the project.
+- **Editor** --- a collaborator who can modify project content and
+  start the current project AI job.
+- **Viewer** --- a collaborator with read-only access.
 
-The owner's identity is stored in the project's `owner_id` field. Other members are represented in the `collaborators` array, where each collaborator has a permission level.
+The owner's identity is stored in the project's `owner_id` field. Other
+members are represented in the `collaborators` array, where each
+collaborator has a permission level.
 
 ### Permission Matrix
 
 | Operation | Viewer | Editor | Owner |
-|---|:---:|:---:|:---:|
+| --- | --- | --- | --- |
 | View project content | Yes | Yes | Yes |
 | Create pages and boards | No | Yes | Yes |
 | Create and modify tasks | No | Yes | Yes |
 | Modify project name and description | No | Yes | Yes |
+| Start a project prioritization job | No | Yes | Yes |
 | Manage collaborators and permissions | No | No | Yes |
 | Manage hourly rates | No | No | Yes |
 | Delete project | No | No | Yes |
 | View detailed cost reports | No | No | Yes |
 
-Access checks are centralized in the `ensure_role` function. It retrieves the user's role through the AccessRepository and verifies whether it meets the minimum required permission.
+Access checks are centralized in the `ensure_role` function. It
+retrieves the user's role through `AccessRepository` and verifies that
+it meets the minimum required permission.
 
 The role hierarchy is:
 
@@ -182,22 +266,26 @@ Viewer < Editor < Owner
 MongoDB stores project-related data in separate collections:
 
 | Collection | Stored entities |
-|---|---|
+| --- | --- |
 | `projects` | Projects and collaborator information. |
 | `pages` | Project pages. |
 | `boards` | Boards and task references. |
 | `tasks` | Tasks and their associated data. |
+| `jobs` | Background job state, input, result, progress, errors, token usage, and timestamps. |
 
-Relationships are maintained through document IDs and explicit references:
+Relationships are maintained through document IDs and explicit
+references:
 
 - Projects maintain `page_ids`.
 - Pages maintain `board_ids`.
 - Boards maintain `task_ids`.
 - Pages, boards, and tasks also store their parent project IDs.
 
-The parent IDs allow the service to query and delete related entities without relying exclusively on the reference arrays.
+The parent IDs allow the service to query and delete related entities
+without relying exclusively on reference arrays.
 
-MongoDB indexes are ensured during application startup. Database migrations are also executed as part of the service lifespan.
+MongoDB indexes are ensured during application startup. Database
+migrations are also executed as part of the service lifespan.
 
 ## Deletion and Cascading Operations
 
@@ -207,21 +295,19 @@ The deletion order is bottom-up:
 
 ```mermaid
 flowchart TD
-    A[Delete Project] --> B[Delete Tasks]
-    B --> C[Delete Boards]
-    C --> D[Delete Pages]
-    D --> E[Delete Project Document]
+    Start([Delete Project]) --> Tasks[Delete Tasks]
+    Tasks --> Boards[Delete Boards]
+    Boards --> Pages[Delete Pages]
+    Pages --> Doc([Delete Project Document])
 ```
 
 The same principle applies to deleting individual pages and boards.
-
-Before deleting children, their references are removed from the parent entity. This helps avoid dangling references if an operation is interrupted.
-
 Project deletion is restricted to the owner.
 
 ## Cost Calculation
 
-Liri provides cost tracking based on collaborator hourly rates and task completion time.
+Liri provides cost tracking based on collaborator hourly rates and task
+completion time.
 
 The cost of an individual collaborator's work is calculated as:
 
@@ -229,25 +315,14 @@ $$
 \text{Cost} = \text{Hourly Rate} \times \text{Time Spent}
 $$
 
-
 A task contributes to project costs only when:
 
 - Its status is `complete`.
 - Its `time_to_complete` value is present.
 
-The total task cost is the sum of the costs of its assigned collaborators.
-
-Costs are propagated through the hierarchy:
-
-```mermaid
-flowchart TD
-    A[Collaborator Hourly Rates] --> B[Task Cost]
-    B --> C[Board Cost Calculation]
-    B --> D[Page Cost Calculation]
-    B --> E[Project Cost Calculation]
-```
-
-Task costs are stored in MongoDB. Higher-level costs (board, page, and project totals) are calculated from stored task costs when requested.
+The total task cost is the sum of the costs of its assigned
+collaborators. Higher-level costs (board, page, and project totals) are
+calculated from task costs when requested.
 
 ### Financial Data Privacy
 
@@ -255,64 +330,58 @@ Hourly rates and calculated costs are treated as private information.
 
 - Owners can access the full financial information of their projects.
 - Editors and viewers cannot access other collaborators' hourly rates.
-- Non-owners receive task and project representations with financial values hidden.
+- Non-owners receive task and project representations with financial
+  values hidden.
 - Detailed cost reports are restricted to owners.
 
 The privacy rules are centralized in the `domain/privacy.py` module.
 
 ## Real-time Communication
 
-The Projects Service provides WebSocket communication for real-time project updates.
+The Projects Service maintains WebSocket connections for real-time
+updates.
 
-Each project has its own WebSocket room, managed by the in-memory `WSHub`.
+Project changes are broadcast through project-specific rooms managed by
+the in-memory `WSHub`. Clients authenticate after establishing the
+connection by sending their JWT access token in the first WebSocket
+message. The server validates the token and checks project membership
+before registering the connection.
 
-Clients authenticate after establishing the connection by sending their JWT access token in the first WebSocket message.
+Background job events use a separate delivery path:
 
-The server validates the token and checks the user's project membership before registering the connection.
+1. The worker publishes a `job_updated` event to the shared Redis
+   channel `liri:events`.
+2. Each Projects Service instance subscribes to that channel.
+3. The subscriber forwards the event to the user-specific WebSocket
+   room.
+4. The frontend receives the job ID, status, progress, project ID, and
+   error (when present).
 
-### Event Format
+Only the user who started the job receives its job updates. Job events
+are separate from project mutation events.
 
-Broadcast messages follow a common structure:
-
-```json
-{
-  "category": "tasks",
-  "operation": "edit",
-  "content": {
-    "id": "task-id"
-  }
-}
-```
-
-Supported categories:
-
-- `projects`
-- `pages`
-- `boards`
-- `tasks`
-
-Supported operations:
-
-- `create`
-- `edit`
-- `delete`
-- `move`
-
-Events are broadcast after the corresponding database operation has been completed.
-
-The hub uses best-effort delivery: a slow or disconnected client does not prevent the original HTTP request from succeeding. Connections that fail to receive messages are removed from their rooms.
-
-WebSocket connections are maintained in application memory and are not shared across multiple service instances.
+Redis Pub/Sub delivery is best-effort. The job state is persisted in
+MongoDB before an event is published, so clients can still retrieve the
+latest state through `GET /api/v1/jobs/{job_id}` if a live event is
+missed or Redis is temporarily unavailable.
 
 ## Error Handling
 
-The service uses domain-specific exceptions to distinguish common failure cases:
+The service uses domain-specific exceptions to distinguish common
+failure cases:
 
-- `NotFoundError` — requested entity does not exist.
-- `PermissionDeniedError` — user does not have the required project role.
-- `BusinessLogicError` — requested operation violates business rules.
+- `NotFoundError` --- requested entity does not exist.
+- `PermissionDeniedError` --- user does not have the required project
+  role or does not own the requested job.
+- `BusinessLogicError` --- requested operation violates business
+  rules.
+- `RateLimitedError` --- an AI job limit has been reached.
+- `InputTooLargeError` --- the project snapshot exceeds the configured
+  AI input limit.
+- `QueueUnavailableError` --- the job queue is unavailable.
 
-These exceptions are handled by the application's registered exception handlers and translated into appropriate HTTP responses.
+These exceptions are handled by the application's registered exception
+handlers and translated into appropriate HTTP responses.
 
 ## Application Lifecycle
 
@@ -322,13 +391,21 @@ During startup, the Projects Service:
 2. Executes pending database migrations.
 3. Ensures required indexes exist.
 4. Initializes the WebSocket hub.
+5. Starts a Redis event subscriber for background job updates.
 
-During shutdown, the MongoDB connection is closed.
+During shutdown, the Redis subscriber is cancelled and the MongoDB
+connection is closed.
 
 ## Architecture Boundaries
 
-The Projects Service owns project-related business logic and data persistence.
+The Projects Service owns project-related business logic, access
+control, data persistence, and job orchestration at the API boundary.
 
-The Authentication Service remains responsible for user authentication and session management.
+The Authentication Service remains responsible for user authentication
+and session management.
 
-The AI functionality currently present in the service is undergoing redevelopment and is not considered part of the completed core project management functionality.
+The AI Worker owns asynchronous job execution and AI model interaction.
+It receives prepared job input and writes job progress and outcomes to
+the jobs collection. It does not apply AI suggestions directly to
+project entities; accepted suggestions are applied through the Projects
+Service task APIs.
