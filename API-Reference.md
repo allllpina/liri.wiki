@@ -3,20 +3,20 @@
 Liri exposes two HTTP API services:
 
 - **Auth Service** — user registration, authentication, session management, and user information.
-- **Projects Service** — project management, pages, boards, tasks, and cost reports.
+- **Projects Service** — project management, tasks, background jobs, and cost reports.
 
 The Nginx gateway exposes both services through a single entry point.
 
 | Service | Public API Prefix | Responsibility |
 |---|---|---|
 | Auth Service | `/auth` | Authentication and user management |
-| Projects Service | `/api/v1` | Project and task management |
+| Projects Service | `/api/v1` | Project management and background jobs |
 
-All endpoints use JSON unless otherwise specified. Authentication endpoints that manage sessions may also set or clear HTTP cookies.
+All HTTP endpoints use JSON unless otherwise specified. Authentication endpoints may also set or clear HTTP cookies.
 
 ## Authentication
 
-Protected endpoints require an access token in the `Authorization` header:
+Protected HTTP endpoints require an access token in the `Authorization` header:
 
 ```http
 Authorization: Bearer <access_token>
@@ -24,7 +24,7 @@ Authorization: Bearer <access_token>
 
 The access token is returned by registration, login, and refresh endpoints.
 
-The refresh token is stored in an HttpOnly cookie and is not expected to be sent manually in the request body.
+The refresh token is stored in an HttpOnly cookie. Clients should not read or send it manually.
 
 ## Auth Service
 
@@ -115,14 +115,16 @@ The response also contains the rotated refresh-token cookie.
 
 Revokes the session associated with the refresh-token cookie and clears that cookie.
 
+Successful response: `204 No Content`.
+
 ### Google OAuth
 
 The OAuth flow consists of two endpoints:
 
 1. `GET /auth/google/login` redirects the user to Google's authorization page.
-2. `GET /auth/google/callback` processes the OAuth response, verifies the user's email, creates or identifies the account, and establishes a session.
+2. `GET /auth/google/callback` processes the OAuth response, verifies the user's email, and creates or identifies the account.
 
-After successful authentication, the browser is redirected to the frontend OAuth callback route.
+After successful authentication, the browser receives a refresh-token cookie and is redirected to the frontend OAuth callback route. The frontend can then obtain an access token through `POST /auth/refresh`.
 
 ### User Endpoints
 
@@ -131,7 +133,7 @@ After successful authentication, the browser is redirected to the frontend OAuth
 | GET | `/get_current_user` | Retrieve the currently authenticated user's information | Bearer token |
 | GET | `/get_user_by_id?user_id={id}` | Retrieve a user by ID | Bearer token |
 
-The user endpoints return public account information, including the user ID, email, and username.
+The endpoints return public account information, including the user ID, email, and username.
 
 ### Health Checks
 
@@ -146,7 +148,7 @@ The readiness endpoint returns HTTP `503` when PostgreSQL is unavailable.
 
 Base path: `/api/v1`
 
-All project-management endpoints require a valid access token.
+All project-management and job endpoints require a valid access token.
 
 ### Projects
 
@@ -313,13 +315,162 @@ Request body:
 
 The task is moved to the specified board. The operation also generates a real-time project event.
 
-## Legacy AI Endpoint
+## Background Jobs
 
-`POST /api/v1/projects/{project_id}/ai-evaluation`
+Background jobs are used for work that should run outside the HTTP request lifecycle.
 
-This endpoint represents the existing legacy AI implementation. It requests task prioritization and recommendations and may update task priorities based on the returned result.
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/jobs` | Create and enqueue a background job |
+| GET | `/jobs/{job_id}` | Retrieve the job status and result |
 
->**This endpoint is not the target AI architecture for Liri.** The AI functionality is planned for redevelopment as a separate inference component. Its future API contract will be documented after that implementation is established.
+### Create Job
+
+`POST /api/v1/jobs`
+
+Request body:
+
+```json
+{
+  "type": "prioritize",
+  "project_id": "<project_id>"
+}
+```
+
+The `project_id` field is optional for job types that do not require a project.
+
+The endpoint returns HTTP `202 Accepted`:
+
+```json
+{
+  "job_id": "<job_id>",
+  "status": "queued"
+}
+```
+
+The job is stored and submitted to the background queue. Processing is performed by the AI Worker.
+
+### Get Job
+
+`GET /api/v1/jobs/{job_id}`
+
+Returns the job information:
+
+```json
+{
+  "id": "<job_id>",
+  "type": "prioritize",
+  "status": "running",
+  "project_id": "<project_id>",
+  "progress": 50,
+  "result": null,
+  "error": null,
+  "tokens": {
+    "input": 0,
+    "output": 0
+  },
+  "created_at": "<timestamp>",
+  "updated_at": "<timestamp>",
+  "finished_at": null
+}
+```
+
+Supported job types:
+
+- `hello` — a test job used to verify the background processing pipeline.
+- `prioritize` — analyzes a project and generates task-priority recommendations.
+
+Supported job statuses:
+
+- `queued`
+- `running`
+- `succeeded`
+- `failed`
+
+The `prioritize` job requires a project ID and at least one task eligible for prioritization. The user must have editor or owner permissions for the project.
+
+AI job limits are currently:
+
+- One active AI analysis per user.
+- Up to 10 AI analyses per user per day.
+- Up to 50 AI analyses globally per day.
+
+The job result contains the generated proposal. Applying the proposal is a separate operation and is not performed automatically by the job.
+
+## Real-time Updates
+
+The Projects Service exposes two WebSocket endpoints.
+
+| Endpoint | Description |
+|---|---|
+| `/api/v1/ws/projects/{project_id}` | Receive events related to a project |
+| `/api/v1/ws/user` | Receive events related to the authenticated user, including background job updates |
+
+### Authentication
+
+After establishing a WebSocket connection, the client must send an authentication message:
+
+```json
+{
+  "type": "auth",
+  "token": "<access_token>"
+}
+```
+
+The message must be sent within five seconds. Otherwise, or if authentication fails, the connection is closed.
+
+After successful authentication, the server sends:
+
+```json
+{
+  "type": "ready"
+}
+```
+
+### Project Events
+
+Project events use the following structure:
+
+```json
+{
+  "category": "tasks",
+  "content": {
+    "id": "<task_id>"
+  },
+  "operation": "edit"
+}
+```
+
+Supported categories:
+
+- `projects`
+- `pages`
+- `boards`
+- `tasks`
+
+Supported operations:
+
+- `create`
+- `edit`
+- `delete`
+- `move`
+
+### Job Updates
+
+The user WebSocket channel sends `job_updated` events when a background job changes state.
+
+```json
+{
+  "type": "job_updated",
+  "job_id": "<job_id>",
+  "project_id": "<project_id>",
+  "status": "running",
+  "progress": 50,
+  "error": null
+}
+```
+
+The event provides status information. Clients should use `GET /api/v1/jobs/{job_id}` to retrieve the full job result.
 
 ## Health Checks
 
@@ -334,24 +485,23 @@ The readiness endpoint returns HTTP `503` when MongoDB is unavailable.
 
 The Projects Service uses centralized exception handlers for domain-level errors.
 
-Common error categories include:
+| HTTP Status | Error | Meaning |
+|---|---|---|
+| `400` | `BusinessLogicError` | Operation violates a business rule |
+| `403` | `PermissionDeniedError` | User does not have permission to perform the operation |
+| `404` | `NotFoundError` | Requested resource does not exist |
+| `413` | `InputTooLargeError` | Input exceeds the allowed size |
+| `429` | `RateLimitedError` | Request or AI usage limit has been reached |
+| `503` | `QueueUnavailableError` | Background job queue is unavailable |
 
-| Error | Meaning |
-|---|---|
-| `NotFoundError` | Requested resource does not exist |
-| `PermissionDeniedError` | User does not have permission to perform the operation |
-| `BusinessLogicError` | Operation violates a business rule |
+Error responses use the following structure:
+
+```json
+{
+  "detail": "Error description"
+}
+```
 
 Authentication errors are handled by the Auth Service and authentication dependencies.
 
 Clients should use the HTTP status code and response body to determine the result of a request.
-
-## Real-time Updates
-
-Several project mutations also broadcast events to connected WebSocket clients:
-
-- Page creation, update, and deletion.
-- Board creation, update, and deletion.
-- Task creation, update, deletion, and movement.
-
-The WebSocket protocol and event payload structure are documented separately in [Real-time Communication](https://github.com/allllpina/liri/wiki/Real%E2%80%90time-Communication).
