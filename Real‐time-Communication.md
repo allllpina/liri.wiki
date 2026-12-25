@@ -1,53 +1,70 @@
 ## Overview
 
-Liri uses WebSockets to deliver real-time updates to users collaborating on the same project.
+Liri uses WebSockets to deliver real-time updates to connected users.
 
-The Projects Service manages WebSocket connections and broadcasts events when project resources are created, updated, deleted, or moved.
+The Projects Service exposes two WebSocket channels with different
+purposes:
 
-The current implementation uses an in-memory connection manager with one room per project.
+- **Project socket** delivers changes to project resources such as
+  projects, pages, boards, and tasks.
+- **User socket** delivers events that belong to an individual user,
+  currently background job updates.
+
+Project resource events are broadcast directly through the in-memory
+WebSocket Hub. Background job events are published by the worker through
+Redis Pub/Sub and then forwarded by each Projects Service instance to
+the relevant user's WebSocket connection.
 
 ## Architecture
 
-The real-time communication flow involves three components:
-
 | Component | Responsibility |
-|---|---|
-| Frontend Socket Service | Establishes connections, authenticates, receives events, and handles reconnection |
-| Projects Service | Authenticates WebSocket clients and publishes project events |
-| WebSocket Hub | Maintains project rooms and broadcasts events to connected clients |
+| --- | --- |
+| Frontend Socket Service | Opens WebSocket connections, sends authentication, receives events, and handles reconnection |
+| Projects Service | Authenticates clients, manages WebSocket rooms, and broadcasts project events |
+| WebSocket Hub | Keeps active connections in project-specific and user-specific rooms |
+| AI Worker | Publishes background job state changes to Redis |
+| Redis Pub/Sub | Distributes job events to Projects Service instances |
+| Job Repository | Persists job state in MongoDB; the API remains the source for retrieving job details and results |
 
 ### Connection Architecture
 
 ```mermaid
 flowchart TD
-    A[Frontend Socket Service] -->|WebSocket| B[Nginx Gateway]
-    B -->|/api/v1/ws/| C[Projects Service]
-    C --> D[JWT Validation]
-    D --> E[Project Access Check]
-    E --> F[WebSocket Hub]
-    F --> G[Project Room]
-    G --> H[Connected Clients]
+    FE[Frontend] --> N[Nginx Gateway]
+    N -->|"/api/v1/ws/projects/{project_id}"| PS[Projects Service]
+    N -->|"/api/v1/ws/user"| PS
+
+    PS --> AUTH[JWT Authentication]
+    AUTH --> PR[Project Access Check]
+    PR --> PH[Project Room]
+    AUTH --> UH[User Room]
+
+    WORKER[AI Worker] -->|Publish job_updated| REDIS[Redis Pub/Sub]
+    REDIS -->|Subscribe liri:events| PS
+    PS --> UH
+    PH --> CLIENTS[Connected Frontend Clients]
+    UH --> CLIENTS
 ```
 
-Nginx proxies WebSocket connections to the Projects Service and supports the required connection upgrade headers.
+Nginx proxies WebSocket connections to the Projects Service and forwards
+the required connection upgrade headers. WebSocket routes are exposed
+through the `/api/v1/ws/` gateway path.
 
 ## Connection Lifecycle
 
-### Establishing a Connection
+### Available Endpoints
 
-The frontend connects to:
-
-```text
-/api/v1/ws/projects/{project_id}
-```
-
-Before opening the connection, the frontend checks whether a valid access token is available.
-
-If the token is missing or expired, the frontend requests a new access token through the Auth Service.
+| Channel | WebSocket endpoint | Purpose |
+| --- | --- | --- |
+| Project | `/api/v1/ws/projects/{project_id}` | Updates for a specific project |
+| User | `/api/v1/ws/user` | Events belonging to the authenticated user, currently job updates |
 
 ### WebSocket Authentication
 
-The access token is sent in the first WebSocket message rather than in the connection URL.
+Both endpoints use the same authentication procedure.
+
+The client sends its access token in the first WebSocket message, not in
+the connection URL:
 
 ```json
 {
@@ -56,16 +73,18 @@ The access token is sent in the first WebSocket message rather than in the conne
 }
 ```
 
-The server waits up to five seconds for this authentication message.
+The server waits up to five seconds for this message.
 
 The backend then:
 
 1. Validates the message type and token.
 2. Decodes the JWT and extracts the user ID.
-3. Checks whether the user has a role in the requested project.
-4. Rejects the connection if authentication or project access validation fails.
-5. Registers the connection in the project's room.
-6. Sends a ready message.
+3. For a project socket, checks whether the user has a role in the
+   requested project.
+4. Rejects the connection if authentication fails or, for a project
+   socket, the user has no project access.
+5. Registers the connection in the appropriate room.
+6. Sends a `ready` message.
 
 Successful authentication response:
 
@@ -75,36 +94,36 @@ Successful authentication response:
 }
 ```
 
-The connection is registered in the room before the ready message is sent. This prevents an event from being missed between successful authorization and connection registration.
+The connection is registered before `ready` is sent. This avoids a gap
+in which an event could be broadcast after authorization but before the
+connection joins its room.
 
-Connections without valid credentials or project access are closed with WebSocket close code `1008` (Policy Violation).
+Connections with invalid credentials or insufficient project access are
+closed with WebSocket close code `1008` (Policy Violation).
 
-## Project Rooms
+## WebSocket Rooms
 
-The WebSocket Hub maintains a separate room for each project.
+The WebSocket Hub maintains two types of rooms:
 
-```mermaid
-flowchart TD
-    A[WebSocket Hub] --> B[Project A]
-    A --> C[Project B]
-    A --> D[Project C]
+- **Project rooms** are keyed by project ID and contain clients
+  authorized to receive updates for that project.
+- **User rooms** are keyed by user ID (`user:{user_id}`) and contain
+  the authenticated user's own connections.
 
-    B --> E[Client 1]
-    B --> F[Client 2]
+A client connected to a project room receives project resource events
+for that project. A client connected to a user room receives personal
+events, such as updates for background jobs started by that user.
 
-    C --> G[Client 3]
-    C --> H[Client 4]
-
-    D --> I[Client 5]
-```
-
-Each room contains the active WebSocket connections associated with its project.
-
-When a client disconnects, its connection is removed from the corresponding room. Empty rooms are removed from the connection manager.
+When a client disconnects, its connection is removed from the
+corresponding room. Empty rooms are removed from the connection manager.
 
 ## Event Protocol
 
-All server-to-client events follow a common structure:
+The server currently sends two event shapes, depending on the channel.
+
+### Project Resource Events
+
+Project resource events use the following structure:
 
 ```json
 {
@@ -114,161 +133,199 @@ All server-to-client events follow a common structure:
 }
 ```
 
-### Event Fields
+#### Event Fields
 
 | Field | Description |
-|---|---|
+| --- | --- |
 | `operation` | Type of operation performed |
 | `category` | Resource category affected by the operation |
 | `content` | Resource data or operation-specific information |
 
-### Supported Operations
+#### Supported Operations
 
 | Operation | Description |
-|---|---|
+| --- | --- |
 | `create` | A resource was created |
 | `edit` | A resource was updated |
 | `delete` | A resource was deleted |
 | `move` | A task was moved between boards |
 
-### Supported Categories
+#### Supported Categories
 
 | Category | Description |
-|---|---|
+| --- | --- |
 | `projects` | Project-level resources |
 | `pages` | Project pages |
 | `boards` | Task boards |
 | `tasks` | Individual tasks |
 
-The event schema validates both operation and category values before broadcasting.
+The event schema validates operation and category values before
+broadcasting.
 
-## Event Examples
+### Background Job Events
 
-### Resource Creation
-
-A creation event contains the serialized resource:
-
-```json
-{
-  "operation": "create",
-  "category": "tasks",
-  "content": {
-    "id": "<task_id>",
-    "name": "Implement authentication"
-  }
-}
-```
-
-The same event structure is used for page and board creation.
-
-### Resource Update
-
-An update event contains the updated resource:
+Background job updates use a separate event shape and are delivered
+through the authenticated user's socket:
 
 ```json
 {
-  "operation": "edit",
-  "category": "tasks",
-  "content": {
-    "id": "<task_id>",
-    "name": "Updated task name"
-  }
+  "type": "job_updated",
+  "job_id": "<job_id>",
+  "status": "running",
+  "progress": 50,
+  "project_id": "<project_id>",
+  "error": null
 }
 ```
 
-### Resource Deletion
+| Field | Description |
+| --- | --- |
+| `type` | Event type; currently `job_updated` |
+| `job_id` | Identifier of the background job |
+| `status` | Current job status |
+| `progress` | Current progress percentage |
+| `project_id` | Related project ID, if available |
+| `error` | Error message when the job has failed; otherwise `null` |
 
-A deletion event contains the identifier of the deleted resource:
+The worker includes the owning `user_id` in the Redis message so the
+Projects Service can route the event to the correct user room. The
+`user_id` is used for routing and is not included in the WebSocket
+message sent to the frontend.
 
-```json
-{
-  "operation": "delete",
-  "category": "tasks",
-  "content": {
-    "id": "<task_id>"
-  }
-}
-```
+The event contains status information, not the job result. Clients
+retrieve the current job document and its result through the Jobs API.
 
-### Task Movement
+## Event Delivery
 
-A task movement event contains the task identifier and both board identifiers:
+### Project Resource Events
 
-```json
-{
-  "operation": "move",
-  "category": "tasks",
-  "content": {
-    "task_id": "<task_id>",
-    "from_board_id": "<source_board_id>",
-    "to_board_id": "<destination_board_id>"
-  }
-}
-```
-
-## Event Broadcasting
-
-Events are broadcast after the corresponding database operation has completed successfully.
+Project resource events are broadcast by the Projects Service after the
+corresponding database operation has completed successfully.
 
 The WebSocket Hub:
 
 1. Validates the event structure.
-2. Retrieves the connections registered in the target project room.
-3. Sends the event to all connected clients concurrently.
+2. Retrieves connections registered in the target project room.
+3. Sends the event to connected clients concurrently.
 4. Removes connections that cannot receive messages.
 
-Broadcasting is best-effort. A slow or disconnected client must not prevent other clients from receiving events or turn a successful HTTP mutation into a failed request.
+Broadcasting is best-effort. A slow or disconnected client must not
+prevent other clients from receiving events or turn a successful HTTP
+mutation into a failed request. Individual sends have a two-second
+timeout.
 
-The server applies a two-second timeout to individual event sends.
+Project resource events are broadcast through the local in-memory hub;
+they are not published through the Redis job-event channel.
+
+### Background Job Events
+
+The background job event flow is:
+
+1. The AI Worker updates the job document in MongoDB.
+2. The worker publishes a `job_updated` event to the Redis channel
+   `liri:events`.
+3. Every Projects Service instance subscribes to that channel.
+4. Each subscriber reads the event's `user_id` and forwards the event
+   to that user's local WebSocket room.
+5. The frontend receives the event through its user socket and updates
+   the corresponding job state.
+
+The worker publishes updates when a job is claimed, when progress is
+reported, and when the job reaches a terminal state. The job reaper also
+publishes an update when it marks a stale or expired job as failed.
+
+Redis publishing is best-effort. A Redis publishing error is logged and
+does not undo a job state that has already been saved. The MongoDB job
+document remains the source of truth.
+
+If a Projects Service instance loses its Redis subscription, it retries
+with increasing delays. The configured retry delays are 1, 2, 5, 10, and
+then 30 seconds, with the last delay repeated.
 
 ## Frontend Message Handling
 
-The frontend Socket Service exposes an `onMessage` method for registering event handlers.
+The frontend uses a shared `SocketService` implementation for both
+WebSocket channels.
 
-Consumers receive validated-by-shape event messages and can update the relevant project state.
+The service:
 
-The client treats the `ready` message as a connection confirmation and does not forward it to application event handlers.
+- obtains a valid access token, refreshing it when necessary;
+- sends the authentication message after the socket opens;
+- treats `ready` as a connection confirmation and does not forward it
+  to application event handlers;
+- passes application events to registered `onMessage` handlers;
+- closes the connection intentionally when the consumer unmounts or
+  disconnects.
 
-The current implementation is server-to-client oriented. Client messages after authentication are not used for application commands; the backend keeps the connection alive by receiving messages.
+The project socket is created for a specific project ID. The user socket
+is created for the signed-in user and is mounted through
+`JobEventsProvider` while the authenticated application area is active.
+
+`JobEventsProvider` distributes `job_updated` messages to subscribers.
+The `useJob` hook uses these events to update a job's status, progress,
+and error state.
+
+The event does not carry the job result. When a job reaches `succeeded`
+or `failed`, the frontend fetches the job again through the Jobs API to
+obtain the persisted final state and result.
+
+The frontend also loads the job when it starts following a job. This
+initial fetch covers updates that may have occurred before the socket
+subscription was ready.
 
 ## Reconnection Strategy
 
-The frontend attempts to reconnect after an unexpected connection closure.
+The frontend attempts to reconnect after an unexpected connection
+closure.
 
-The current reconnection behavior includes:
+The current behavior includes:
 
-- A three-second delay before retrying.
-- Reuse of a valid access token when possible.
-- Refreshing the access token if it is missing or expired.
-- A forced token refresh after a `1008` rejection.
-- Stopping retries if the connection is rejected again after the forced refresh.
-- No reconnection after an intentional client-side disconnect.
+- a three-second delay before retrying;
+- reuse of a valid access token when possible;
+- refreshing the access token if it is missing or expired;
+- one forced token refresh after a `1008` rejection;
+- stopping retries if the connection is rejected again after that
+  forced refresh;
+- no reconnection after an intentional client-side disconnect.
 
-This allows temporary connection interruptions and expired access tokens to be handled without requiring the user to manually reload the application.
+This handles temporary connection interruptions and expired access
+tokens without requiring the user to reload the application.
 
 ## Security Considerations
 
-The real-time communication implementation follows several security rules:
+The real-time communication implementation follows these rules:
 
 - WebSocket connections require a valid access token.
 - The token is sent in the first message, not in the URL.
-- The backend verifies project membership before registering a connection.
-- Users without project access cannot join the corresponding room.
-- Only authenticated connections receive project events.
+- The backend verifies project membership before registering a project
+  socket.
+- User sockets are registered only in the room associated with the
+  authenticated user ID.
+- Users without project access cannot join the corresponding project
+  room.
+- Only authenticated connections receive events.
 - Invalid event structures are rejected before broadcasting.
-
-The project access check uses the same role information stored for project authorization.
+- Nginx access logs use the request URI without the query string;
+  authentication tokens are not placed in WebSocket URLs.
 
 ## Current Limitations
 
-The current WebSocket Hub stores connections in process memory.
+The current implementation has several delivery limitations:
 
-Consequently:
-
-- Connections are local to a single Projects Service process.
-- Multiple service replicas would not automatically share connection state.
+- WebSocket connections are stored in process memory.
+- Project resource events are broadcast only by the Projects Service
+  instance handling the mutation. They are not distributed between
+  service instances through Redis.
+- Background job events are distributed to API instances through Redis
+  Pub/Sub, but Pub/Sub is not a durable message queue.
 - Events are not persisted for disconnected clients.
-- Clients do not receive missed events after reconnecting.
-- Broadcasting is best-effort rather than a durable message-delivery mechanism.
+- Clients do not receive a replay of missed events after reconnecting.
+- Broadcasting is best-effort; it is not a guarantee of delivery.
 
-A future multi-instance deployment may require a shared publish/subscribe mechanism so that events can reach clients connected to different service instances.
+The frontend compensates for missed job events by loading job state
+through the Jobs API. MongoDB remains the source of truth for job status
+and results.
+
+A future multi-instance deployment that requires project resource events
+to reach clients connected to other Projects Service instances will need
+a shared event distribution mechanism for those events as well.
